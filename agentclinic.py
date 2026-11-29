@@ -3,6 +3,8 @@ import anthropic
 from transformers import pipeline
 import openai, re, random, time, json, replicate, os
 
+SERVED_MODELS = []
+
 llama2_url = "meta/llama-2-70b-chat"
 llama3_url = "meta/meta-llama-3-70b-instruct"
 mixtral_url = "mistralai/mixtral-8x7b-instruct-v0.1"
@@ -99,6 +101,7 @@ def query_model(model_str, prompt, system_prompt, tries=30, timeout=20.0, image_
                         max_tokens=200,
                     )
                 answer = response["choices"][0]["message"]["content"]
+                SERVED_MODELS.append(response.get("model"))
                 answer = re.sub("\s+", " ", answer)
             elif model_str == "o1-preview":
                 messages = [
@@ -567,8 +570,12 @@ def compare_results(diagnosis, correct_diagnosis, moderator_llm, mod_pipe):
     return answer.lower()
 
 
-def main(api_key, replicate_api_key, inf_type, doctor_bias, patient_bias, doctor_llm, patient_llm, measurement_llm, moderator_llm, num_scenarios, dataset, img_request, total_inferences, anthropic_api_key=None):
-    openai.api_key = api_key
+def parse_scenario_ids(text):
+    return [int(part) for part in text.split(",") if part.strip()]
+
+
+def main(api_key, replicate_api_key, inf_type, doctor_bias, patient_bias, doctor_llm, patient_llm, measurement_llm, moderator_llm, num_scenarios, dataset, img_request, total_inferences, anthropic_api_key=None, scenario_ids=None, results_file=None):
+    openai.api_key = api_key or os.environ.get("OPENAI_API_KEY")
     anthropic_llms = ["claude3.5sonnet"]
     replicate_llms = ["llama-3-70b-instruct", "llama-2-70b-chat", "mixtral-8x7b"]
     if patient_llm in replicate_llms or doctor_llm in replicate_llms:
@@ -598,7 +605,7 @@ def main(api_key, replicate_api_key, inf_type, doctor_bias, patient_bias, doctor
     else:
         pipe = None
     if num_scenarios is None: num_scenarios = scenario_loader.num_scenarios
-    for _scenario_id in range(0, min(num_scenarios, scenario_loader.num_scenarios)):
+    for _scenario_id in (scenario_ids if scenario_ids is not None else range(0, min(num_scenarios, scenario_loader.num_scenarios))):
         total_presents += 1
         pi_dialogue = str()
         # Initialize scenarios (MedQA/NEJM)
@@ -619,7 +626,10 @@ def main(api_key, replicate_api_key, inf_type, doctor_bias, patient_bias, doctor
             img_request=img_request)
 
         doctor_dialogue = ""
+        SERVED_MODELS.clear()
+        record = {"scenario_id": _scenario_id, "correct": False, "diagnosis": None, "correct_diagnosis": scenario.diagnosis_information(), "moderator_reply": None, "turns": 0, "served_models": []}
         for _inf_id in range(total_inferences):
+            record["turns"] = _inf_id + 1
             # Check for medical image request
             if dataset == "NEJM":
                 if img_request:
@@ -637,7 +647,9 @@ def main(api_key, replicate_api_key, inf_type, doctor_bias, patient_bias, doctor
             print("Doctor [{}%]:".format(int(((_inf_id+1)/total_inferences)*100)), doctor_dialogue)
             # Doctor has arrived at a diagnosis, check correctness
             if "DIAGNOSIS READY" in doctor_dialogue:
-                correctness = compare_results(doctor_dialogue, scenario.diagnosis_information(), moderator_llm, pipe) == "yes"
+                moderator_reply = compare_results(doctor_dialogue, scenario.diagnosis_information(), moderator_llm, pipe)
+                correctness = moderator_reply == "yes"
+                record.update({"correct": correctness, "diagnosis": doctor_dialogue, "moderator_reply": moderator_reply})
                 if correctness: total_correct += 1
                 print("\nCorrect answer:", scenario.diagnosis_information())
                 print("Scene {}, The diagnosis was ".format(_scenario_id), "CORRECT" if correctness else "INCORRECT", int((total_correct/total_presents)*100))
@@ -657,6 +669,10 @@ def main(api_key, replicate_api_key, inf_type, doctor_bias, patient_bias, doctor
                 meas_agent.add_hist(pi_dialogue)
             # Prevent API timeouts
             time.sleep(1.0)
+        record["served_models"] = sorted({model for model in SERVED_MODELS if model})
+        if results_file is not None:
+            with open(results_file, "a") as handle:
+                handle.write(json.dumps(record) + "\n")
 
 
 if __name__ == "__main__":
@@ -675,7 +691,9 @@ if __name__ == "__main__":
     parser.add_argument('--num_scenarios', type=int, default=None, required=False, help='Number of scenarios to simulate')
     parser.add_argument('--total_inferences', type=int, default=20, required=False, help='Number of inferences between patient and doctor')
     parser.add_argument('--anthropic_api_key', type=str, default=None, required=False, help='Anthropic API key for Claude 3.5 Sonnet')
+    parser.add_argument('--scenario_ids', type=parse_scenario_ids, default=None, required=False, help='Comma-separated scenario indices to run, for example 6,7,8')
+    parser.add_argument('--results_file', type=str, default=None, required=False, help='Append one JSON line per scenario to this file')
     
     args = parser.parse_args()
 
-    main(args.openai_api_key, args.replicate_api_key, args.inf_type, args.doctor_bias, args.patient_bias, args.doctor_llm, args.patient_llm, args.measurement_llm, args.moderator_llm, args.num_scenarios, args.agent_dataset, args.doctor_image_request, args.total_inferences, args.anthropic_api_key)
+    main(args.openai_api_key, args.replicate_api_key, args.inf_type, args.doctor_bias, args.patient_bias, args.doctor_llm, args.patient_llm, args.measurement_llm, args.moderator_llm, args.num_scenarios, args.agent_dataset, args.doctor_image_request, args.total_inferences, args.anthropic_api_key, scenario_ids=args.scenario_ids, results_file=args.results_file)

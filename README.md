@@ -4,6 +4,39 @@
   <img src="media/mainfigure.png" alt="Demonstration of the flow of AgentClinic" style="width: 99%;">
 </p>
 
+## Harbor parity (branch `harbor-parity`)
+
+This branch is the original side of the parity experiment for the Harbor AgentClinic adapter ([harbor-framework/adapters#132](https://github.com/harbor-framework/adapters/pull/132)). It changes only `agentclinic.py`, and none of its prompts, dialogue loop or scoring:
+
+- `--scenario_ids 6,7,8` runs these case indices, in this order.
+- `--results_file run.jsonl` appends one JSON line per case: `scenario_id`, `correct`, `diagnosis`, `correct_diagnosis`, the lowercased `moderator_reply`, `turns` and `served_models`.
+- `OPENAI_API_KEY` is read from the environment when `--openai_api_key` is not given.
+- The model that served each `gpt-4o-mini` call is recorded in `served_models`.
+
+`harbor_parity/tests` runs the same scripted consultations through this branch and through the original `agentclinic.py` at `b6fbe22`, with the model API stubbed, and asserts identical model calls (prompt, system prompt, model, temperature and max_tokens) for every role. Two more tests run the command line end to end against a local fake endpoint, directly and through `harbor_parity/usage_shim.py`.
+
+### Reproduce the parity runs
+
+```bash
+git clone -b harbor-parity https://github.com/X-iZhang/AgentClinic && cd AgentClinic
+python3.11 -m venv .venv && . .venv/bin/activate
+pip install -r harbor_parity/requirements-lock.txt
+export OPENAI_API_KEY=...
+for run in 1 2 3; do
+  python agentclinic.py --agent_dataset MedQA_Ext \
+    --doctor_llm gpt-4o-mini --patient_llm gpt-4o-mini --measurement_llm gpt-4o-mini --moderator_llm gpt-4o-mini \
+    --scenario_ids 6,7,8,22,23,26,28,35,55,57,59,62,70,108,129,139,151,163,173,188,189,211 \
+    --results_file run$run.jsonl
+done
+python -c 'import json, sys; [print(f, sum(json.loads(line)["correct"] for line in open(f)) / 22) for f in sys.argv[1:]]' run1.jsonl run2.jsonl run3.jsonl
+```
+
+- The 22 indices are the adapter's `--split parity` subset (`random.Random(42).sample` over the 215 MedQA extended cases); accuracy is correct diagnoses divided by 22.
+- As upstream, a model call is retried 30 times, 20 s apart, and the run stops if it still fails; rerun the cases missing from that run's results file.
+- Call accounting: the parity runs were launched as `AGENTCLINIC_USAGE_LOG=usage.jsonl python harbor_parity/usage_shim.py agentclinic.py ...` with the same arguments. The wrapper only appends each model call's role, served model, token usage, finish reason or error (API keys redacted) to that file; requests and replies are unchanged.
+- Tests: `pip install pytest && python -m pytest harbor_parity/tests` (needs the git history that contains `b6fbe22`).
+- Results on 2026-11-28 with `gpt-4o-mini` (served as `gpt-4o-mini-2024-07-18`) for all four roles: 0.1818, 0.2273, 0.1818, mean 0.1970 ± 0.0152 (sample SEM); the Harbor adapter scored 0.1364, 0.1818, 0.2727, mean 0.1970 ± 0.0401.
+
 ## Release
 - [09/13/2024] 🍓 We release new results and support for o1!
 - [08/17/2024] 🎆 Major updates 🎇
